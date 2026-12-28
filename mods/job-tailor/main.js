@@ -1,5 +1,6 @@
 // Job Tailor: paste a job posting URL (or JD text) to run a 3-stage
-// resume & cover letter tailoring pipeline using any installed coding agent.
+// resume & cover letter tailoring pipeline using any installed coding agent,
+// with integrated LLM-agnostic JSONL step logging (agent_logger.py + view_trace.py).
 // Minimum setup: (1) Resume, (2) Professional Profile, (3) Current Job / Work Context.
 
 import { View, div, svg, image } from "gpui-kit";
@@ -13,11 +14,14 @@ import {
   notify,
   checking,
   home,
+  appHome,
   shared,
   setShared,
   knownAgents,
   pickFiles,
   pickFolder,
+  exec,
+  readTextFile,
 } from "herdr";
 import * as fs from "fs/promises";
 
@@ -38,6 +42,7 @@ function defaultConfig() {
     contextPaths: [],
     outputDir: "",
     agentKey: "",
+    loggingEnabled: true,
   };
 }
 
@@ -52,6 +57,8 @@ function loadConfig() {
       : [],
     outputDir: typeof saved.outputDir === "string" ? saved.outputDir : "",
     agentKey: typeof saved.agentKey === "string" ? saved.agentKey : "",
+    loggingEnabled:
+      typeof saved.loggingEnabled === "boolean" ? saved.loggingEnabled : true,
   };
 }
 
@@ -61,6 +68,14 @@ function isConfigComplete(cfg) {
       cfg.profilePath.trim() &&
       cfg.contextPaths.length > 0
   );
+}
+
+function randomHex(len) {
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += Math.floor(Math.random() * 16).toString(16);
+  }
+  return out;
 }
 
 function dirname(filePath) {
@@ -88,10 +103,35 @@ function resolvedOutputDir(cfg) {
   return `${home()}/job-applications`;
 }
 
+function resolvedLogsDir(cfg) {
+  return `${resolvedOutputDir(cfg)}/logs`;
+}
+
 function resolvedWorkDir(cfg) {
   if (cfg.outputDir.trim()) return dirname(cfg.outputDir.trim());
   if (cfg.resumePath.trim()) return dirname(cfg.resumePath.trim());
   return home();
+}
+
+function loggerScriptPath() {
+  return `${appHome()}/mods/job-tailor/agent_logger.py`;
+}
+
+function viewerScriptPath() {
+  return `${appHome()}/mods/job-tailor/view_trace.py`;
+}
+
+function formatDuration(ms) {
+  if (typeof ms !== "number" || Number.isNaN(ms)) return "-";
+  if (ms >= 60000) return `${(ms / 60000).toFixed(1)}m`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+function shortTimestamp(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const m = iso.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+  return m ? `${m[1]} ${m[2]}Z` : iso.slice(0, 16);
 }
 
 function tabTitleFor(urlText, slugText) {
@@ -105,13 +145,24 @@ function tabTitleFor(urlText, slugText) {
   }
 }
 
-function buildPrompt(urlText, slugText, cfg) {
+function launchArgs(agent, prompt) {
+  const isAgy =
+    agent?.key === "antigravity" ||
+    agent?.run?.[0] === "agy" ||
+    (agent?.name ?? "").toLowerCase().includes("antigravity");
+  if (isAgy) {
+    return { argv: [...agent.run, "-i", prompt] };
+  }
+  return { argv: agent.run, task: prompt };
+}
+
+function buildPrompt(urlText, slugText, cfg, traceCtx) {
   const outRoot = resolvedOutputDir(cfg);
   const slug = slugText.trim();
   const targetDir = slug ? `${outRoot}/${slug}` : `${outRoot}/<company>-<role>`;
   const contextList = cfg.contextPaths.map((p) => `  - ${p}`).join("\n");
 
-  return [
+  const lines = [
     "Run a 3-stage resume & cover letter tailoring pipeline for the job posting below.",
     "Execute the 3 stages sequentially (use subagents if your environment supports them, otherwise run each stage thoroughly in order) and save all 4 markdown deliverables.",
     "",
@@ -149,10 +200,105 @@ function buildPrompt(urlText, slugText, cfg) {
     "2. Strictly preserve factual accuracy: never fabricate experience, titles, dates, or metrics. Mark optional metric placeholders clearly with [TBD: ...].",
     `3. Write ${targetDir}/resume.md: clean, ATS-friendly Markdown with tailored headline, executive summary, reordered/emphasized experience bullets mirroring the job's language naturally, and curated technical skills.`,
     `4. Write ${targetDir}/cover-letter.md: concise (3–4 short paragraphs, ~250–350 words), specific to the company and role, leading with top differentiators and addressing any key gap proactively if warranted.`,
+  ];
+
+  if (traceCtx) {
+    lines.push(
+      "",
+      "## Step Logging (JSONL Trace)",
+      `Log each stage to the shared trace using \`python3 "${traceCtx.loggerPath}"\`:`,
+      `- Log dir: \`${traceCtx.logDir}\``,
+      `- Trace ID: \`${traceCtx.traceId}\``,
+      `- Parent span ID: \`${traceCtx.rootSpanId}\``,
+      "Before each stage, run:",
+      `\`SPAN_ID=$(python3 "${traceCtx.loggerPath}" start --log-dir "${traceCtx.logDir}" --trace-id "${traceCtx.traceId}" --parent-span-id "${traceCtx.rootSpanId}" --agent "<job-reviewer|fit-reviewer|resume-writer>" --step-type task --name "<stage-1-job-reviewer|stage-2-fit-reviewer|stage-3-resume-writer>")\``,
+      "After each stage completes (or fails), run:",
+      `\`python3 "${traceCtx.loggerPath}" end --log-dir "${traceCtx.logDir}" --span-id "$SPAN_ID" --status ok --output "<brief summary or file path>"\` (use \`--status error --error "<reason>"\` on failure).`,
+      "If you pause for user input (e.g. login wall/CAPTCHA), log a `human_in_loop` event with the `log` subcommand."
+    );
+  }
+
+  lines.push(
     "",
     "## Final Handoff",
-    "Summarize the Fit Verdict, top 3 tailored angles, any [TBD] placeholders needing human input, and list the paths to all 4 generated files.",
-  ].join("\n");
+    "Summarize the Fit Verdict, top 3 tailored angles, any [TBD] placeholders needing human input, and list the paths to all 4 generated files."
+  );
+
+  return lines.join("\n");
+}
+
+async function listDirNames(dir) {
+  try {
+    const entries = await fs.readdir(dir);
+    if (Array.isArray(entries)) {
+      return entries
+        .map((e) => (typeof e === "string" ? e : e?.name))
+        .filter((n) => typeof n === "string" && n.length > 0);
+    }
+  } catch {}
+  try {
+    const r = await exec("ls", ["-1", dir]);
+    if (r.code === 0 && r.stdout) {
+      return r.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  } catch {}
+  return null;
+}
+
+function summarizeTrace(filePath, rawText) {
+  const lines = rawText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const records = [];
+  for (const line of lines) {
+    try {
+      records.push(JSON.parse(line));
+    } catch {}
+  }
+  if (records.length === 0) return null;
+
+  const traceId = records[0].trace_id ?? basename(filePath).replace(/\.jsonl$/, "");
+  const agentsSet = new Set();
+  let okCount = 0;
+  let errCount = 0;
+  let title = "";
+  let totalDuration = 0;
+  let latestTs = "";
+  let earliestTs = "";
+
+  const spanIds = new Set(records.map((r) => r.span_id).filter(Boolean));
+  for (const r of records) {
+    if (r.agent) agentsSet.add(String(r.agent));
+    if (r.status === "error") errCount++;
+    else okCount++;
+    if (!title && r.input && typeof r.input === "object" && r.input.title) {
+      title = String(r.input.title);
+    }
+    if (typeof r.timestamp === "string") {
+      if (!earliestTs || r.timestamp < earliestTs) earliestTs = r.timestamp;
+      if (!latestTs || r.timestamp > latestTs) latestTs = r.timestamp;
+    }
+    if (!r.parent_span_id || !spanIds.has(r.parent_span_id)) {
+      totalDuration += Number(r.duration_ms || 0);
+    } else if (records.length > 1 && r.parent_span_id && Number(r.duration_ms || 0) > 0) {
+      // If root launch span had 0ms duration, sum child durations as fallback
+      totalDuration += Number(r.duration_ms || 0);
+    }
+  }
+
+  return {
+    traceId,
+    filePath,
+    title: title || traceId,
+    stepCount: records.length,
+    okCount,
+    errCount,
+    agents: Array.from(agentsSet),
+    durationMs: totalDuration,
+    startedAt: earliestTs,
+    sortKey: latestTs || earliestTs || traceId,
+  };
 }
 
 export default class JobTailor extends View {
@@ -163,6 +309,7 @@ export default class JobTailor extends View {
     this.slugText = "";
     this.error = null;
     this.apps = [];
+    this.traces = [];
     this.activeField = "url";
     this.agents = Array.isArray(shared(AGENTS_CACHE_KEY))
       ? shared(AGENTS_CACHE_KEY)
@@ -212,6 +359,7 @@ export default class JobTailor extends View {
       }
       this.loadAgents(cx);
       this.loadApplications(cx);
+      this.loadTraces(cx);
     }
   }
 
@@ -225,6 +373,7 @@ export default class JobTailor extends View {
     setShared(CONFIG_KEY, this.config);
     this.error = null;
     this.loadApplications(cx);
+    this.loadTraces(cx);
     cx?.notify();
   }
 
@@ -262,34 +411,69 @@ export default class JobTailor extends View {
     const outDir = resolvedOutputDir(this.config);
     cx.spawn(async (cx) => {
       try {
-        const entries = await fs.readdir(outDir, { withFileTypes: true });
-        const dirs = entries.filter(
-          (e) => e.isDirectory() && !e.name.startsWith(".")
+        const names = await listDirNames(outDir);
+        if (!names) {
+          this.apps = [];
+          cx.notify();
+          return;
+        }
+        const candidates = names.filter(
+          (n) => !n.startsWith(".") && n !== "logs"
         );
         const loaded = [];
-        for (const d of dirs.slice(0, 12)) {
-          const dirPath = `${outDir}/${d.name}`;
-          let files = [];
-          try {
-            files = await fs.readdir(dirPath);
-          } catch {
-            files = [];
-          }
+        for (const name of candidates.slice(0, 24)) {
+          const dirPath = `${outDir}/${name}`;
+          const files = await listDirNames(dirPath);
+          if (!files) continue; // Not a directory
           const fileSet = new Set(files);
           loaded.push({
-            slug: d.name,
+            slug: name,
             path: dirPath,
             present: EXPECTED_FILES.map((f) => ({
               ...f,
               ok: fileSet.has(f.key),
             })),
           });
+          if (loaded.length >= 12) break;
         }
         loaded.sort((a, b) => a.slug.localeCompare(b.slug));
         this.apps = loaded;
         cx.notify();
       } catch {
         this.apps = [];
+        cx.notify();
+      }
+    });
+  }
+
+  loadTraces(cx) {
+    const logsDir = resolvedLogsDir(this.config);
+    cx.spawn(async (cx) => {
+      try {
+        const names = await listDirNames(logsDir);
+        if (!names) {
+          this.traces = [];
+          cx.notify();
+          return;
+        }
+        const files = names
+          .filter((n) => !n.startsWith(".") && n.endsWith(".jsonl"))
+          .map((n) => `${logsDir}/${n}`);
+
+        const summaries = [];
+        for (const filePath of files.slice(0, 25)) {
+          try {
+            const text = await readTextFile(filePath);
+            if (!text) continue;
+            const summary = summarizeTrace(filePath, text);
+            if (summary) summaries.push(summary);
+          } catch {}
+        }
+        summaries.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
+        this.traces = summaries.slice(0, 15);
+        cx.notify();
+      } catch {
+        this.traces = [];
         cx.notify();
       }
     });
@@ -378,6 +562,9 @@ export default class JobTailor extends View {
       this.urlInput.blur();
       this.slugInput.blur();
       this.handle.focus();
+      if (next === "traces") {
+        this.loadTraces(cx);
+      }
     }
     cx.notify();
   }
@@ -408,9 +595,49 @@ export default class JobTailor extends View {
     }
 
     const slug = (this.slugInput.value() ?? "").trim();
-    const prompt = buildPrompt(raw, slug, this.config);
     const title = tabTitleFor(raw, slug);
     const workDir = resolvedWorkDir(this.config);
+
+    let traceCtx = null;
+    if (this.config.loggingEnabled) {
+      const traceId = `run_${randomHex(12)}`;
+      const rootSpanId = `step_${randomHex(8)}`;
+      const logDir = resolvedLogsDir(this.config);
+      const loggerPath = loggerScriptPath();
+      traceCtx = { traceId, rootSpanId, logDir, loggerPath, agentKey: agent.key };
+
+      exec("python3", [
+        loggerPath,
+        "log",
+        "--log-dir",
+        logDir,
+        "--trace-id",
+        traceId,
+        "--span-id",
+        rootSpanId,
+        "--agent",
+        "job-tailor-mod",
+        "--step-type",
+        "routing",
+        "--name",
+        "launch_pipeline",
+        "--input",
+        JSON.stringify({
+          title,
+          slug: slug || null,
+          agent: agent.key,
+          job_posting: raw.slice(0, 400),
+        }),
+        "--metadata",
+        JSON.stringify({
+          agent_name: agent.name,
+          work_dir: workDir,
+          output_dir: resolvedOutputDir(this.config),
+        }),
+      ]).catch(() => {});
+    }
+
+    const prompt = buildPrompt(raw, slug, this.config, traceCtx);
 
     const existingSpace = spaces().find(
       (s) => !s.machine && s.folder === workDir
@@ -419,8 +646,7 @@ export default class JobTailor extends View {
     const args = {
       name: title,
       folder: workDir,
-      argv: agent.run,
-      task: prompt,
+      ...launchArgs(agent, prompt),
     };
     if (existingSpace) {
       args.space = existingSpace.id;
@@ -432,7 +658,9 @@ export default class JobTailor extends View {
     run("tab.new", args);
     notify({
       title: "Job Tailor started",
-      body: `Running 3-stage pipeline in ${title} via ${agent.name}`,
+      body: traceCtx
+        ? `Running 3-stage pipeline in ${title} via ${agent.name} (${traceCtx.traceId})`
+        : `Running 3-stage pipeline in ${title} via ${agent.name}`,
       level: "info",
     });
   }
@@ -443,6 +671,16 @@ export default class JobTailor extends View {
     run("tab.new", {
       name: app.slug,
       folder: app.path,
+    });
+  }
+
+  openTrace(trace) {
+    const p = props() ?? {};
+    if (p.overlay) closeOverlay(p.overlay);
+    run("tab.new", {
+      name: `Trace: ${trace.traceId}`,
+      folder: resolvedLogsDir(this.config),
+      argv: ["python3", viewerScriptPath(), trace.filePath, "-v"],
     });
   }
 
@@ -815,6 +1053,61 @@ export default class JobTailor extends View {
                 )
               )
           )
+          .child(
+            v_flex()
+              .p(10)
+              .rounded(8)
+              .bg(t.background)
+              .border_1()
+              .border_color(t.border)
+              .gap(6)
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .child(
+                    div()
+                      .text_size(12)
+                      .font_medium()
+                      .text_color(t.foreground)
+                      .child("Agentic Step Logging (JSONL)")
+                  )
+                  .child(
+                    h_flex()
+                      .id("jt-toggle-logging")
+                      .h(24)
+                      .px(9)
+                      .items_center()
+                      .rounded(6)
+                      .border_1()
+                      .border_color(cfg.loggingEnabled ? t.accent : t.input)
+                      .bg(cfg.loggingEnabled ? t.selected : t.raised)
+                      .text_color(cfg.loggingEnabled ? t.accent : t.muted)
+                      .text_size(11)
+                      .font_medium()
+                      .cursor_pointer()
+                      .hover((s) => s.opacity(0.88))
+                      .on_click((_e, cx) =>
+                        this.saveConfig(
+                          { loggingEnabled: !cfg.loggingEnabled },
+                          cx
+                        )
+                      )
+                      .child(cfg.loggingEnabled ? "Enabled" : "Disabled")
+                  )
+              )
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(
+                    cfg.loggingEnabled
+                      ? `Saves step traces to ${shortPath(resolvedLogsDir(cfg))}/`
+                      : "Disabled — pipeline runs will not write JSONL traces"
+                  )
+              )
+          )
       )
       .when(Boolean(this.error), (el) =>
         el.child(div().text_size(11.5).text_color(t.blocked).child(this.error))
@@ -842,6 +1135,149 @@ export default class JobTailor extends View {
               (_e, cx) => this.switchView("tailor", cx)
             )
           )
+      );
+  }
+
+  renderTraces(t) {
+    const logsDir = resolvedLogsDir(this.config);
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .pt(12)
+      .gap(8)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .flex_1()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .truncate()
+              .child(`Trace Logs (${shortPath(logsDir)})`)
+          )
+          .child(
+            this.renderSmallButton("jt-traces-refresh", "Refresh", (_e, cx) =>
+              this.loadTraces(cx)
+            )
+          )
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .gap(6)
+          .when(this.traces.length === 0, (el) =>
+            el.child(
+              div()
+                .p(12)
+                .rounded(8)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .text_size(11.5)
+                .text_color(t.dim)
+                .child(
+                  "No trace logs yet. Run a pipeline with Agentic Step Logging enabled to inspect step trees here."
+                )
+            )
+          )
+          .children(
+            this.traces.map((tr) =>
+              v_flex()
+                .id(`jt-trace-${tr.traceId}`)
+                .px(10)
+                .py(8)
+                .rounded(8)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .gap(4)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.raised))
+                .on_click(() => this.openTrace(tr))
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .child(
+                      div()
+                        .flex_1()
+                        .text_size(12)
+                        .font_medium()
+                        .text_color(t.foreground)
+                        .truncate()
+                        .child(tr.title)
+                    )
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .items_center()
+                        .child(
+                          div()
+                            .px(6)
+                            .py(2)
+                            .rounded(4)
+                            .bg(t.raised)
+                            .text_size(10)
+                            .text_color(t.muted)
+                            .child(`${tr.stepCount} step${tr.stepCount === 1 ? "" : "s"}`)
+                        )
+                        .child(
+                          div()
+                            .px(6)
+                            .py(2)
+                            .rounded(4)
+                            .bg(tr.errCount > 0 ? t.raised : t.selected)
+                            .text_size(10)
+                            .text_color(tr.errCount > 0 ? t.blocked : t.done)
+                            .child(
+                              tr.errCount > 0
+                                ? `${tr.errCount} error${tr.errCount === 1 ? "" : "s"}`
+                                : "all ok"
+                            )
+                        )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .child(
+                      div()
+                        .flex_1()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .truncate()
+                        .child(
+                          `${tr.traceId} · ${tr.agents.join(", ")}`
+                        )
+                    )
+                    .child(
+                      div()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .child(
+                          `${formatDuration(tr.durationMs)} · ${shortTimestamp(
+                            tr.startedAt
+                          )}`
+                        )
+                    )
+                )
+            )
+          )
+      )
+      .child(
+        div()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .child("Click any trace to open its colored tree in view_trace.py.")
       );
   }
 
@@ -930,7 +1366,7 @@ export default class JobTailor extends View {
                     cfg.profilePath
                   )} · ${cfg.contextPaths.length} context item${
                     cfg.contextPaths.length === 1 ? "" : "s"
-                  }`
+                  }${cfg.loggingEnabled ? " · JSONL trace on" : ""}`
                 )
             )
         )
@@ -1145,6 +1581,17 @@ export default class JobTailor extends View {
               )
               .child(
                 navTab(
+                  "jt-tab-traces",
+                  this.traces.length > 0
+                    ? `Traces (${this.traces.length})`
+                    : "Traces",
+                  this.view === "traces",
+                  null,
+                  (_e, cx) => this.switchView("traces", cx)
+                )
+              )
+              .child(
+                navTab(
                   "jt-tab-setup",
                   "Setup",
                   this.view === "setup",
@@ -1158,7 +1605,11 @@ export default class JobTailor extends View {
           )
       )
       .child(
-        this.view === "setup" ? this.renderSetup(t) : this.renderTailor(t, p)
+        this.view === "setup"
+          ? this.renderSetup(t)
+          : this.view === "traces"
+          ? this.renderTraces(t)
+          : this.renderTailor(t, p)
       );
   }
 }

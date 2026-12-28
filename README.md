@@ -13,11 +13,13 @@ A [Herdr](https://herdr.dev) overlay mod that turns any job posting URL or descr
   2. **Fit Reviewer** — maps requirements against your real experience, highlights differentiators, flags gaps, and gives an Apply/Pass verdict (`fit-assessment.md`).
   3. **Resume & Cover Letter Writer** — produces an ATS-friendly tailored resume (`resume.md`) and a concise 250–350 word cover letter (`cover-letter.md`) without fabricating titles, dates, or metrics.
 - **Recent Applications tracker:** Lists your saved application folders with status badges for each of the 4 deliverables and opens any folder in a new tab on click.
+- **Built-in LLM-agnostic step tracing (`agent_logger.py` + `view_trace.py`):** Logs every pipeline launch and stage (`job-reviewer`, `fit-reviewer`, `resume-writer`) to append-only JSONL under `<output-folder>/logs/`, with a dedicated **Traces** tab to inspect colored execution trees in one click.
 
 ## Requirements
 
 - [Herdr](https://herdr.dev) desktop app
 - At least one supported coding agent CLI installed locally
+- Python 3 (optional — stdlib only, used for JSONL step logging and trace tree inspection)
 - Three local career inputs (any format your coding agent can read — Markdown, PDF, TXT, DOCX, etc.):
   1. **Resume** — a copy of your current resume
   2. **Professional Profile** — your career summary, bio, framing rules, or positioning notes

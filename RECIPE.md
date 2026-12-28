@@ -8,16 +8,20 @@ Job Tailor is a Herdr overlay dialog that lets you paste any job posting URL or 
 
 A centered 580×560 px dialog painted in `theme().popover` with 18 px padding and `theme().foreground` text:
 
-- **Header row:** Left side shows the 15 px semibold title `Job Tailor` above an 11.5 px `dim` subtitle naming the active coding agent (`3-stage resume & cover letter pipeline via <Agent>`). Right side has two 26 px rounded pill tabs (`Tailor` and `Setup`, the active one highlighted with `selected` fill and `accent` border/text), a 6 px status dot on `Setup` (`done` when all three required inputs are configured, `blocked` otherwise), and an 11 px `dim` `Esc` hint when opened as an overlay.
+- **Header row:** Left side shows the 15 px semibold title `Job Tailor` above an 11.5 px `dim` subtitle naming the active coding agent (`3-stage resume & cover letter pipeline via <Agent>`). Right side has three 26 px rounded pill tabs (`Tailor`, `Traces` with count when > 0, and `Setup`, the active one highlighted with `selected` fill and `accent` border/text), a 6 px status dot on `Setup` (`done` when all three required inputs are configured, `blocked` otherwise), and an 11 px `dim` `Esc` hint when opened as an overlay.
 - **Setup view** (shown automatically until the three required inputs are set, or whenever `Setup` is clicked):
   - An 11.5 px `muted` intro line explaining that all files stay local and are read directly by the chosen coding agent.
-  - A scrollable stack of five `background`-filled 8 px-rounded cards separated by 8 px gaps:
+  - A scrollable stack of six `background`-filled 8 px-rounded cards separated by 8 px gaps:
     1. **1 Resume (Required):** numbered badge (`selected`/`accent` once set, `raised`/`muted` when empty), `Pick File` / `Change` and `Clear` 24 px buttons, and the truncated `~/...` path or format hint.
     2. **2 Professional Profile (Required):** same layout for a career summary, bio, or positioning notes file.
     3. **3 Current Job & Work Context (Required):** `+ Files` and `+ Folder` buttons, plus a vertical list of selected paths in `raised` rows, each with an inline `×` remove control.
     4. **Output Folder:** shows the resolved applications directory (defaults to `<resume folder>/applications`, or `~/job-applications` before a resume is chosen) with `Change` and `Default` buttons.
     5. **Coding Agent:** a wrapping row of clickable chips for every installed agent returned by `knownAgents()`, each showing its 12 px program icon and name, with the active agent highlighted in `selected` fill and `accent` border/text.
+    6. **Agentic Step Logging (JSONL):** toggle button (`Enabled` / `Disabled`, default `Enabled`) and the resolved trace log directory (`<outputDir>/logs/`).
   - **Footer row:** left status text (`All 3 required inputs configured` in `done`, or `Set all 3 required inputs to start` in `dim`), right `Done — Go to Tailor` / `Back to Tailor` 30 px button (`solid` fill when ready, `raised` otherwise).
+- **Traces view:**
+  - Header showing `Trace Logs (<outputDir>/logs)` and a `Refresh` button.
+  - Scrollable list of up to 15 most recent `.jsonl` trace files sorted newest first. Each card shows the run title, step count badge, status badge (`all ok` in `done` or `N error(s)` in `blocked`), trace ID, participating agents, total duration, and UTC timestamp. Clicking a card opens a terminal tab running `python3 <mod>/view_trace.py <trace.jsonl> -v`.
 - **Tailor view:**
   - **3-stage pipeline strip:** three `raised` chips joined by `→` arrows: `1 Job Reviewer → 2 Fit Reviewer → 3 Resume & Cover Letter`.
   - **Input summary or setup callout:** if setup is complete, a single `dim` line listing the resume filename, profile filename, and context item count; if incomplete, a `blocked`-bordered callout with an `Open Setup →` button.
@@ -39,10 +43,11 @@ A centered 580×560 px dialog painted in `theme().popover` with 18 px padding an
 
 ## Built from
 
-- **Mod folder:** `mods/job-tailor/` containing `mod.json` and `main.js`. No custom layout file, no extra assets, and no `keys.json` required.
+- **Mod folder:** `mods/job-tailor/` containing `mod.json`, `main.js`, `agent_logger.py` (Python 3 stdlib-only JSONL step logger with `start`/`end`/`log` CLI), and `view_trace.py` (CLI tree viewer). No custom layout file, no extra assets, and no `keys.json` required.
 - **`mod.json`:** `"place": "none"`, `"overlay": { "width": 580, "height": 560 }`, and one `palette` entry (`"group": "Career"`, `"command": "mod.open"`, `"args": { "name": "job-tailor" }`).
 - **UI imports:** `View`, `div`, `svg`, `image` from `"gpui-kit"`; `v_flex`, `h_flex`, `InputState`, `Input` from `"gpui-base"`.
-- **`herdr` functions used:** `run`, `props`, `closeOverlay`, `theme`, `spaces`, `notify`, `checking`, `home`, `shared`, `setShared`, `knownAgents`, `pickFiles`, `pickFolder`.
+- **`herdr` functions used:** `run`, `props`, `closeOverlay`, `theme`, `spaces`, `notify`, `checking`, `home`, `appHome`, `shared`, `setShared`, `knownAgents`, `pickFiles`, `pickFolder`, `exec`, `readTextFile`.
+- **Programs run:** `python3` (only when Agentic Step Logging is enabled, to invoke `agent_logger.py` on launch and `view_trace.py` when inspecting a trace).
 - **Filesystem:** `fs.readdir` from `"fs/promises"` (read-only scan of the configured output folder to list recent applications and check for the 4 expected markdown files).
 - **App commands called:** `tab.new` (with `{ name, folder, argv, task, space? }` to launch the pipeline, or `{ name, folder }` to open a saved application folder).
 - **Shipped mods / icons used:** None directly; agent chips render each agent's own `icon` from `knownAgents()`.
@@ -51,6 +56,7 @@ A centered 580×560 px dialog painted in `theme().popover` with 18 px padding an
 
 - **Minimum user requirements:** Users do not need any specific vault or folder structure, but they must have three local inputs ready to pick: (1) a copy of their resume, (2) a professional profile or career summary file, and (3) at least one file or folder with details about their current job and work.
 - **Installed coding agent required:** The mod relies on `knownAgents()` and requires at least one supported coding agent CLI (such as Claude Code, Codex, Gemini CLI, Cursor, Antigravity `agy`, etc.) installed on the local machine.
+- **Antigravity (`agy`) prompt flag:** Antigravity CLI expects `-i <prompt>` in `argv` (`{ argv: [...agent.run, "-i", prompt] }`) rather than Herdr's generic `task` field; other agents use `{ argv: agent.run, task: prompt }`.
 - **Shared state over `localStorage`:** Overlay `props()` include a dynamic overlay ID on every open, so configuration is stored in `shared("job-tailor.config")` rather than `localStorage` to guarantee persistence across opens and restarts.
 - **Local machine only:** `pickFiles`, `pickFolder`, and `fs.readdir` operate on the local machine (`!s.machine`). Remote spaces are not targeted.
 - **Recent list cap:** Only the first 12 non-hidden subdirectories in the output folder are displayed.
