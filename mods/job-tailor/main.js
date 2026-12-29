@@ -1,5 +1,5 @@
-// Job Tailor: paste a job posting URL (or JD text) to run a 3-stage
-// resume & cover letter tailoring pipeline using any installed coding agent,
+// Job Tailor: paste a job posting URL (or JD text) to run a 4-stage
+// resume, cover letter & interview Q&A tailoring pipeline using any installed coding agent,
 // with integrated LLM-agnostic JSONL step logging (agent_logger.py + view_trace.py).
 // Minimum setup: (1) Resume, (2) Professional Profile, (3) Current Job / Work Context.
 
@@ -33,6 +33,7 @@ const EXPECTED_FILES = [
   { key: "fit-assessment.md", label: "Fit" },
   { key: "resume.md", label: "Resume" },
   { key: "cover-letter.md", label: "Cover Letter" },
+  { key: "interview-qa.md", label: "Q&A" },
 ];
 
 function defaultConfig() {
@@ -163,8 +164,8 @@ function buildPrompt(urlText, slugText, cfg, traceCtx) {
   const contextList = cfg.contextPaths.map((p) => `  - ${p}`).join("\n");
 
   const lines = [
-    "Run a 3-stage resume & cover letter tailoring pipeline for the job posting below.",
-    "Execute the 3 stages sequentially (use subagents if your environment supports them, otherwise run each stage thoroughly in order) and save all 4 markdown deliverables.",
+    "Run a 4-stage resume, cover letter & interview prep tailoring pipeline for the job posting below.",
+    "Execute the 4 stages sequentially (use subagents if your environment supports them, otherwise run each stage thoroughly in order) and save all 5 markdown deliverables.",
     "",
     "## Candidate Source Material (Read Before Writing)",
     `- **Resume:** ${cfg.resumePath}`,
@@ -200,6 +201,15 @@ function buildPrompt(urlText, slugText, cfg, traceCtx) {
     "2. Strictly preserve factual accuracy: never fabricate experience, titles, dates, or metrics. Mark optional metric placeholders clearly with [TBD: ...].",
     `3. Write ${targetDir}/resume.md: clean, ATS-friendly Markdown with tailored headline, executive summary, reordered/emphasized experience bullets mirroring the job's language naturally, and curated technical skills.`,
     `4. Write ${targetDir}/cover-letter.md: concise (3–4 short paragraphs, ~250–350 words), specific to the company and role, leading with top differentiators and addressing any key gap proactively if warranted.`,
+    "",
+    "## Stage 4 — Interview Prep Coach",
+    `1. Read ${targetDir}/job-analysis.md, ${targetDir}/fit-assessment.md, ${targetDir}/resume.md, and all candidate source files.`,
+    "2. Strictly preserve factual accuracy: base every model answer on verified candidate experience; never fabricate roles, projects, or metrics (mark optional metric placeholders clearly with [TBD: ...]).",
+    `3. Write ${targetDir}/interview-qa.md with tailored interview questions and model answers grounded in the job description:`,
+    "   - **Role & Technical / Domain Questions (5–7 Q&As):** tied directly to the JD's core responsibilities, must-have skills, and day-to-day scope; include key talking points and a concise, concrete model answer for each.",
+    "   - **Behavioral & Leadership Questions (4–5 Q&As):** aligned to the role's seniority, org signals, and the candidate's top differentiators, using structured STAR (Situation, Task, Action, Result) answers.",
+    "   - **Gap, Objection & Curveball Questions (3–4 Q&As):** probing the gaps or risks identified in fit-assessment.md, with honest, non-defensive framing that bridges to verified strengths.",
+    "   - **Questions to Ask the Interviewer (3–5 questions):** tailored to the JD's implicit signals and 90-day/1-year expectations.",
   ];
 
   if (traceCtx) {
@@ -211,7 +221,7 @@ function buildPrompt(urlText, slugText, cfg, traceCtx) {
       `- Trace ID: \`${traceCtx.traceId}\``,
       `- Parent span ID: \`${traceCtx.rootSpanId}\``,
       "Before each stage, run:",
-      `\`SPAN_ID=$(python3 "${traceCtx.loggerPath}" start --log-dir "${traceCtx.logDir}" --trace-id "${traceCtx.traceId}" --parent-span-id "${traceCtx.rootSpanId}" --agent "<job-reviewer|fit-reviewer|resume-writer>" --step-type task --name "<stage-1-job-reviewer|stage-2-fit-reviewer|stage-3-resume-writer>")\``,
+      `\`SPAN_ID=$(python3 "${traceCtx.loggerPath}" start --log-dir "${traceCtx.logDir}" --trace-id "${traceCtx.traceId}" --parent-span-id "${traceCtx.rootSpanId}" --agent "<job-reviewer|fit-reviewer|resume-writer|interview-coach>" --step-type task --name "<stage-1-job-reviewer|stage-2-fit-reviewer|stage-3-resume-writer|stage-4-interview-coach>")\``,
       "After each stage completes (or fails), run:",
       `\`python3 "${traceCtx.loggerPath}" end --log-dir "${traceCtx.logDir}" --span-id "$SPAN_ID" --status ok --output "<brief summary or file path>"\` (use \`--status error --error "<reason>"\` on failure).`,
       "If you pause for user input (e.g. login wall/CAPTCHA), log a `human_in_loop` event with the `log` subcommand."
@@ -221,7 +231,7 @@ function buildPrompt(urlText, slugText, cfg, traceCtx) {
   lines.push(
     "",
     "## Final Handoff",
-    "Summarize the Fit Verdict, top 3 tailored angles, any [TBD] placeholders needing human input, and list the paths to all 4 generated files."
+    "Summarize the Fit Verdict, top 3 tailored angles, key interview themes to prepare for, any [TBD] placeholders needing human input, and list the paths to all 5 generated files."
   );
 
   return lines.join("\n");
@@ -659,8 +669,8 @@ export default class JobTailor extends View {
     notify({
       title: "Job Tailor started",
       body: traceCtx
-        ? `Running 3-stage pipeline in ${title} via ${agent.name} (${traceCtx.traceId})`
-        : `Running 3-stage pipeline in ${title} via ${agent.name}`,
+        ? `Running 4-stage pipeline in ${title} via ${agent.name} (${traceCtx.traceId})`
+        : `Running 4-stage pipeline in ${title} via ${agent.name}`,
       level: "info",
     });
   }
@@ -1317,12 +1327,15 @@ export default class JobTailor extends View {
         h_flex()
           .pt(10)
           .gap(6)
+          .flex_wrap()
           .items_center()
           .child(stageChip("1", "Job Reviewer"))
           .child(div().text_size(11).text_color(t.dim).child("→"))
           .child(stageChip("2", "Fit Reviewer"))
           .child(div().text_size(11).text_color(t.dim).child("→"))
-          .child(stageChip("3", "Resume & Cover Letter"))
+          .child(stageChip("3", "Resume & Letter"))
+          .child(div().text_size(11).text_color(t.dim).child("→"))
+          .child(stageChip("4", "Interview Q&A"))
       )
       .when(!ready, (el) =>
         el.child(
@@ -1413,7 +1426,7 @@ export default class JobTailor extends View {
             )
           )
           .child(
-            this.renderButton("jt-run", "Run 3-Stage Pipeline", true, (_e, cx) =>
+            this.renderButton("jt-run", "Run 4-Stage Pipeline", true, (_e, cx) =>
               this.submit(cx)
             )
           )
@@ -1480,8 +1493,11 @@ export default class JobTailor extends View {
                     .cursor_pointer()
                     .hover((s) => s.bg(t.raised))
                     .on_click(() => this.openAppFolder(app))
+                    .gap(8)
                     .child(
                       div()
+                        .flex_1()
+                        .min_w(0)
                         .text_size(12)
                         .font_medium()
                         .text_color(t.foreground)
@@ -1561,8 +1577,8 @@ export default class JobTailor extends View {
                   .text_color(t.dim)
                   .child(
                     activeAgent
-                      ? `3-stage resume & cover letter pipeline via ${activeAgent.name}`
-                      : "3-stage resume & cover letter pipeline"
+                      ? `4-stage resume, cover letter & interview Q&A via ${activeAgent.name}`
+                      : "4-stage resume, cover letter & interview Q&A pipeline"
                   )
               )
           )

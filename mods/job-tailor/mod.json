@@ -1,16 +1,16 @@
 {
   "place": "none",
   "overlay": {
-    "width": 580,
+    "width": 620,
     "height": 560
   },
   "palette": [
     {
-      "title": "Job Tailor — Resume & Cover Letter",
+      "title": "Job Tailor — Resume, Cover Letter & Interview Q&A",
       "command": "mod.open",
       "args": { "name": "job-tailor" },
       "group": "Career",
-      "words": "resume cv job posting cover letter tailor career application"
+      "words": "resume cv job posting cover letter interview questions answers prep tailor career application"
     }
   ]
 }
